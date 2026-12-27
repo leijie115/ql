@@ -38,7 +38,10 @@ function wait(ms) {
 
 function truncate(value, maxLen) {
   const text = String(value || '');
-  return text.length > maxLen ? `${text.slice(0, maxLen)}...` : text;
+  if (text.length <= maxLen) return text;
+  // 截断处若只留下代理对的前半个编码单元，连它一起去掉。
+  const prefix = text.slice(0, maxLen).replace(/[\uD800-\uDBFF]$/, '');
+  return `${prefix}...`;
 }
 
 function parsePpxJson(body) {
@@ -127,8 +130,10 @@ function readArgs() {
 
 function sendTG(botToken, chatId, text) {
   if (!botToken || !chatId || !text) return Promise.resolve();
+  // u 模式下只替换孤立的代理码元，保留完整的 emoji 和生僻字。
+  const safeText = escapeHtml(text).replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
   return $.get({
-    url: `https://api.telegram.org/bot${botToken}/sendMessage?chat_id=${chatId}&text=${encodeURIComponent(escapeHtml(text))}&parse_mode=HTML`,
+    url: `https://api.telegram.org/bot${botToken}/sendMessage?chat_id=${chatId}&text=${encodeURIComponent(safeText)}&parse_mode=HTML`,
   }).catch(() => {});
 }
 
@@ -522,7 +527,7 @@ async function collect(serverUrl, payload) {
         return;
       }
 
-      lastError = `collect status=${resp.status} body=${String(resp.body || '').slice(0, 120)}`;
+      lastError = `collect status=${resp.status} body=${truncate(resp.body, 120)}`;
       if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt < COLLECT_MAX_ATTEMPTS) {
         notifyPPX(
           '上报重试',
@@ -534,7 +539,7 @@ async function collect(serverUrl, payload) {
 
       notifyPPX(
         '上报失败',
-        `status=${resp.status} item=${payload.item_id} body=${String(resp.body || '').slice(0, 160)}`
+        `status=${resp.status} item=${payload.item_id} body=${truncate(resp.body, 160)}`
       );
       const err = new Error(lastError);
       err.retryable = false;
