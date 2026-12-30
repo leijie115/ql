@@ -15,21 +15,30 @@ const TG_MESSAGE_MAX_LEN = 3600;
 const ENABLE_LOON_NOTIFY = false;
 const LARGE_ID_KEYS = '(?:item|cell|root_cell|comment)_id';
 
+// Loon 的响应脚本限时 60 秒。为通知和 $done 预留时间。
+const STARTED_AT = Date.now();
+const COLLECT_DEADLINE = STARTED_AT + 45000;
+const TG_DEADLINE = STARTED_AT + 55000;
+let tgLimited = false;
+const FEED_CONCURRENCY = 3;
+
+function request(method, opts, deadline = COLLECT_DEADLINE) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return Promise.reject(new Error('PPX deadline exceeded'));
+  return new Promise((resolve, reject) => {
+    const options = Object.assign({}, opts, { timeout: Math.min(5000, remaining) });
+    $httpClient[method](options, (err, resp, data) => {
+      if (err || !resp) return reject(new Error('HTTP request failed'));
+      resolve({ status: resp.status, body: data });
+    });
+  });
+}
+
 const $ = {
   notify: (title, subtitle, body) => $notification.post(title, subtitle, body),
   done: () => $done({}),
-  get: (opts) =>
-    new Promise((resolve, reject) =>
-      $httpClient.get(opts, (err, resp, data) =>
-        err ? reject(err) : resolve({ status: resp.status, body: data })
-      )
-    ),
-  post: (opts) =>
-    new Promise((resolve, reject) =>
-      $httpClient.post(opts, (err, resp, data) =>
-        err ? reject(err) : resolve({ status: resp.status, body: data })
-      )
-    ),
+  get: (opts) => request('get', opts),
+  post: (opts) => request('post', opts),
 };
 
 function wait(ms) {
@@ -74,13 +83,6 @@ function firstId() {
 function notifyPPX(subtitle, body) {
   if (!ENABLE_LOON_NOTIFY) return;
   $.notify('皮皮虾', subtitle, truncate(body, NOTIFY_MAX_LEN));
-}
-
-function escapeHtml(text) {
-  return String(text || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
 }
 
 function readArgs() {
@@ -128,13 +130,30 @@ function readArgs() {
   }, {});
 }
 
-function sendTG(botToken, chatId, text) {
-  if (!botToken || !chatId || !text) return Promise.resolve();
-  // u 模式下只替换孤立的代理码元，保留完整的 emoji 和生僻字。
-  const safeText = escapeHtml(text).replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
-  return $.get({
-    url: `https://api.telegram.org/bot${botToken}/sendMessage?chat_id=${chatId}&text=${encodeURIComponent(safeText)}&parse_mode=HTML`,
-  }).catch(() => {});
+async function sendTG(botToken, chatId, text) {
+  if (!botToken || !chatId || !text || tgLimited) return;
+  // 纯文本 POST，避免长诊断被 URL 长度截断，不记录带 token 的 URL。
+  const safeText = String(text).replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
+  try {
+    const resp = await request('post', {
+      url: `https://api.telegram.org/bot${botToken}/sendMessage`,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: safeText }),
+    }, TG_DEADLINE);
+    let result;
+    try { result = JSON.parse(resp.body); } catch (_) {}
+    if (resp.status !== 200 || !result || result.ok !== true) {
+      tgLimited = resp.status === 429 || (result && result.error_code === 429);
+      const retry = result && result.parameters && result.parameters.retry_after;
+      console.log(`[PPX] TG failed status=${resp.status} code=${result && result.error_code || '-'} retry_after=${retry || '-'}`);
+      return false;
+    }
+    console.log('[PPX] TG ok');
+    return true;
+  } catch (_) {
+    console.log('[PPX] TG failed: network or timeout');
+    return false;
+  }
 }
 
 async function sendTGChunks(botToken, chatId, title, lines) {
@@ -155,7 +174,8 @@ async function sendTGChunks(botToken, chatId, title, lines) {
   if (current) chunks.push(current);
   for (let i = 0; i < chunks.length; i++) {
     const prefix = chunks.length > 1 ? `[${i + 1}/${chunks.length}] ` : '';
-    await sendTG(botToken, chatId, `${prefix}${chunks[i]}`);
+    const sent = await sendTG(botToken, chatId, `${prefix}${chunks[i]}`);
+    if (!sent) break;
   }
 }
 
@@ -512,15 +532,14 @@ async function collect(serverUrl, payload) {
   console.log(`[PPX-DEBUG] body 实际: item_id_in_body=${idMatch ? idMatch[1] : 'NOT_FOUND'} payload.item_id=${payload.item_id}`);
 
   const url = serverUrl.replace(/\/+$/, '') + '/collect';
+  const options = { url, headers: { 'Content-Type': 'application/json' }, body };
+  // 仅对指定上报主机直连，保留自定义服务器和 Telegram 的原有分流。
+  if (/^https?:\/\/ppx\.leos\.cyou(?::\d+)?\//i.test(url)) options.node = 'DIRECT';
   let lastError = '';
 
   for (let attempt = 1; attempt <= COLLECT_MAX_ATTEMPTS; attempt++) {
     try {
-      const resp = await $.post({
-        url,
-        headers: { 'Content-Type': 'application/json' },
-        body,
-      });
+      const resp = await $.post(options);
 
       if (resp.status >= 200 && resp.status < 300) {
         notifyPPX('上报成功', `item=${payload.item_id} status=${resp.status} attempt=${attempt}`);
@@ -528,7 +547,8 @@ async function collect(serverUrl, payload) {
       }
 
       lastError = `collect status=${resp.status} body=${truncate(resp.body, 120)}`;
-      if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt < COLLECT_MAX_ATTEMPTS) {
+      const transient = [502, 503, 504].includes(resp.status);
+      if (transient && attempt < COLLECT_MAX_ATTEMPTS && Date.now() + 800 * attempt < COLLECT_DEADLINE) {
         notifyPPX(
           '上报重试',
           `item=${payload.item_id} status=${resp.status} attempt=${attempt}/${COLLECT_MAX_ATTEMPTS}`
@@ -549,7 +569,7 @@ async function collect(serverUrl, payload) {
       if (e && e.retryable === false) {
         throw e;
       }
-      if (attempt < COLLECT_MAX_ATTEMPTS) {
+      if (attempt < COLLECT_MAX_ATTEMPTS && Date.now() + 800 * attempt < COLLECT_DEADLINE) {
         notifyPPX('上报重试', `item=${payload.item_id} error=${truncate(lastError, 80)} attempt=${attempt}/${COLLECT_MAX_ATTEMPTS}`);
         await wait(800 * attempt);
         continue;
@@ -643,7 +663,7 @@ async function fetchCommentPages(feedUrl, reqHeaders, itemId, cellType, minComme
 function buildFeedDebugLines(summary, diagnostics) {
   const lines = [
     `host=${summary.host} route=${summary.route}`,
-    `feed=${summary.total} item=${diagnostics.length} 评论卡=${summary.commentCellCount} 候选=${summary.candidateCount} 主动=${summary.activeTried}/${summary.activeTargetCount} 上报=${summary.successCount} 失败=${summary.failedCount}`,
+    `feed=${summary.total} item=${diagnostics.length} 评论卡=${summary.commentCellCount} 候选=${summary.candidateCount} 主动=${summary.activeTried}/${summary.activeTargetCount} 上报=${summary.successCount} 失败=${summary.failedCount} 超时跳过=${summary.timedOut}`,
   ];
 
   diagnostics.forEach((row, index) => {
@@ -716,6 +736,7 @@ async function handleFeed(feedData, serverUrl, reqUrl, reqHeaders) {
   let activeFailed = 0;
   let collectFailed = 0;
   const activeTargets = [];
+  const readyTargets = [];
 
   for (const id in itemById) {
     const item = itemById[id];
@@ -753,15 +774,7 @@ async function handleFeed(feedData, serverUrl, reqUrl, reqHeaders) {
     candidateCount++;
 
     if (comments.length >= MIN_COLLECT_COMMENTS) {
-      try {
-        await collect(serverUrl, buildPayload(item, comments, 'feed', id));
-        successCount++;
-        diagnostic.status = 'feed上报成功';
-      } catch (e) {
-        collectFailed++;
-        diagnostic.status = 'feed上报失败';
-        diagnostic.error = e && e.message ? e.message : String(e);
-      }
+      readyTargets.push({ id, item, comments, diagnostic });
       continue;
     }
 
@@ -774,9 +787,31 @@ async function handleFeed(feedData, serverUrl, reqUrl, reqHeaders) {
     `帖子=${Object.keys(itemById).length} 评论卡=${commentCellCount} stats>=${MIN_STAT_COMMENT_COUNT} 候选=${candidateCount} 需主动=${activeTargets.length}`
   );
 
-  for (const target of activeTargets.slice(0, MAX_ACTIVE_COMMENT_REQUESTS)) {
-    activeTried++;
+  // 优先处理已有评论的帖子。每个帖子内的分页、重试仍按顺序进行。
+  const queue = readyTargets.concat(activeTargets.slice(0, MAX_ACTIVE_COMMENT_REQUESTS));
+  let next = 0;
+  async function worker() {
+    while (next < queue.length && Date.now() < COLLECT_DEADLINE) {
+      await processTarget(queue[next++]);
+    }
+  }
 
+  async function processTarget(target) {
+    if (target.comments) {
+      try {
+        await collect(serverUrl, buildPayload(target.item, target.comments, 'feed', target.id));
+        successCount++;
+        target.diagnostic.status = 'feed上报成功';
+      } catch (e) {
+        collectFailed++;
+        target.diagnostic.status = 'feed上报失败';
+        target.diagnostic.error = e && e.message ? e.message : String(e);
+      }
+      return;
+    }
+
+    activeTried++;
+    let uploading = false;
     try {
       notifyPPX('准备主动拉评论', `item=${target.id} stats=${target.commentCount}`);
       const page = await fetchCommentPages(reqUrl, reqHeaders, target.id, target.cellType, MIN_COLLECT_COMMENTS);
@@ -799,22 +834,31 @@ async function handleFeed(feedData, serverUrl, reqUrl, reqHeaders) {
           `item=${target.id} images=${payload.images.length} comments=${payload.comments.length}`
         );
         console.log(`[PPX] comment fetch ${target.id} not enough images=${payload.images.length} comments=${payload.comments.length}`);
-        continue;
+        return;
       }
 
+      uploading = true;
       await collect(serverUrl, payload);
       activeFetched++;
       successCount++;
       target.diagnostic.status = '主动上报成功';
     } catch (e) {
-      activeFailed++;
+      if (uploading) collectFailed++;
+      else activeFailed++;
       target.diagnostic.detailAttempted = true;
-      target.diagnostic.status = '主动拉取/上报失败';
+      target.diagnostic.status = uploading ? '主动上报失败' : '主动拉取失败';
       target.diagnostic.error = e && e.message ? e.message : String(e);
       notifyPPX('主动处理失败', `item=${target.id} ${e && e.message ? e.message : e}`);
-      console.log(`[PPX] comment fetch ${target.id} failed: ${e && e.message ? e.message : e}`);
+      console.log(`[PPX] ${target.diagnostic.status} item=${target.id}`);
     }
   }
+
+  await Promise.all(Array.from({ length: Math.min(FEED_CONCURRENCY, queue.length) }, worker));
+  const timedOut = queue.length - next;
+  queue.slice(next).forEach((target) => {
+    target.diagnostic.status = '未处理:耗时超限';
+  });
+  if (timedOut) console.log(`[PPX] deadline skipped=${timedOut}`);
 
   activeTargets.slice(MAX_ACTIVE_COMMENT_REQUESTS).forEach((target) => {
     if (target.diagnostic.status === '待主动拉详情') {
@@ -840,8 +884,10 @@ async function handleFeed(feedData, serverUrl, reqUrl, reqHeaders) {
     activeFailed,
     collectFailed,
     failedCount: activeFailed + collectFailed,
+    timedOut,
   };
 
+  console.log(`[PPX] feed ${JSON.stringify(summary)} elapsed=${Date.now() - STARTED_AT}ms`);
   return {
     debugTitle: '皮皮虾 Feed 抓取诊断',
     debugLines: buildFeedDebugLines(summary, diagnostics),
@@ -895,7 +941,7 @@ async function handleComments(commentData, serverUrl, reqUrl) {
   return { successCount: 1, itemId: payload.item_id, comments: payload.comments.length };
 }
 
-(async () => {
+async function main() {
   const req = getRequest();
   const resp = getResponse();
   const args = readArgs();
@@ -903,6 +949,7 @@ async function handleComments(commentData, serverUrl, reqUrl) {
   const tgBotToken = args.tg_bot_token || '';
   const tgChatId = args.tg_chat_id || '';
   const reqUrl = req.url || '';
+  console.log(`[PPX] hit ${hostOf(reqUrl)}${routeOf(reqUrl)} body=${resp && resp.body ? resp.body.length : 0}`);
 
   if (/^https?:\/\/neverssl\.com\/ppx-debug/.test(reqUrl)) {
     notifyPPX(
@@ -910,11 +957,11 @@ async function handleComments(commentData, serverUrl, reqUrl) {
       `method=${req.method || 'n/a'} url=${routeOf(reqUrl)} response=${resp ? 'yes' : 'no'} server=${serverUrl || '未配置'} body=${resp && resp.body ? resp.body.length : 0}`
     );
     notifyPPX('测试命中', `response=${resp ? 'yes' : 'no'} status=${resp && resp.status ? resp.status : 'n/a'}`);
-    return $.done();
+    return;
   }
 
   if (!isPpxTraceRequest(reqUrl, req.headers || {})) {
-    return $.done();
+    return;
   }
 
   notifyPPX(
@@ -927,7 +974,7 @@ async function handleComments(commentData, serverUrl, reqUrl) {
       '请求已抓到',
       `host=${hostOf(reqUrl)} route=${routeOf(reqUrl)} ua=${truncate(headerValue(req.headers, 'user-agent'), 140)}`
     );
-    return $.done();
+    return;
   }
 
   const isTargetResponse =
@@ -937,12 +984,13 @@ async function handleComments(commentData, serverUrl, reqUrl) {
       '域名响应命中',
       `host=${hostOf(reqUrl)} route=${routeOf(reqUrl)} body=${resp && resp.body ? resp.body.length : 0}`
     );
-    return $.done();
+    return;
   }
 
   if (!serverUrl) {
+    console.log('[PPX] missing server_url');
     notifyPPX('配置缺失', '请在插件参数中填写服务器地址');
-    return $.done();
+    return;
   }
 
   try {
@@ -962,6 +1010,7 @@ async function handleComments(commentData, serverUrl, reqUrl) {
       result = { skipped: true, reason: 'unknown_url' };
     }
 
+    if (!tgBotToken || !tgChatId) console.log('[PPX] TG not configured');
     if (result && result.debugLines) {
       await sendTGChunks(tgBotToken, tgChatId, result.debugTitle, result.debugLines);
     }
@@ -974,9 +1023,11 @@ async function handleComments(commentData, serverUrl, reqUrl) {
     }
   } catch (e) {
     const message = e && e.message ? e.message : String(e);
+    console.log('[PPX] processing failed');
     notifyPPX('脚本异常', message);
     await sendTG(tgBotToken, tgChatId, `皮皮虾脚本异常: ${message}`);
   }
+}
 
-  $.done();
-})();
+// 参数解析等早期错误同样要释放原响应。
+main().catch(() => console.log('[PPX] script failed')).then(() => $.done());
